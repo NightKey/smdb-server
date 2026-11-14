@@ -21,7 +21,8 @@ class HTMLServer(Base):
             title: str = "HTML Server",
             disable_cache: bool = False,
             response_charset: str = "UTF-8",
-            address_filter: Callable[[str], bool] = lambda _: True
+            address_filter: Callable[[str], bool] = lambda _: True,
+            forward_exception_message: bool = False,
     ):
         super().__init__(
             logger=logger,
@@ -36,6 +37,7 @@ class HTMLServer(Base):
         self.disable_cache = disable_cache
         self.address_filter = address_filter
         self.server_task: Union[asyncio.Task, None] = None
+        self.forward_exception_message = forward_exception_message
 
     @wrapped
     def render_template_file(self, name: str, **kwargs) -> str:
@@ -103,7 +105,7 @@ class HTMLServer(Base):
             writer.close()
             return
         self.try_log(message=f'Accepted connection from {addr[0]}:{addr[1]}')
-        handler = HTTPRequestHandler(reader=reader, writer=writer, page_title=self.pageTitle, cwd=self.cwd, charset=self.charset, logger=self.logger, disable_cache=self.disable_cache)
+        handler = HTTPRequestHandler(reader=reader, writer=writer, page_title=self.pageTitle, cwd=self.cwd, charset=self.charset, logger=self.logger, disable_cache=self.disable_cache, forward_exception_message=self.forward_exception_message)
         await handler.handle_request()
 
     @async_wrapped

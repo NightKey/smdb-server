@@ -25,7 +25,8 @@ class HTTPRequestHandler(Base):
             logger: Union[Logger, None] = None,
             disable_cache: bool = False,
             source_address: str = "",
-            source_filter: Callable[[str], bool] = lambda _: True
+            source_filter: Callable[[str], bool] = lambda _: True,
+            forward_exception_message: bool = False,
     ) -> None:
         super().__init__(
             logger=logger,
@@ -42,6 +43,7 @@ class HTTPRequestHandler(Base):
         self.disable_cache = disable_cache
         self.source_address = source_address
         self.source_filter = source_filter
+        self.forward_exception_message = forward_exception_message
 
     @async_wrapped
     async def handle_request(self):
@@ -78,7 +80,7 @@ class HTTPRequestHandler(Base):
             await self.cleanup()
         except Exception as ex:
             self.try_log(message=f"Exception during handling request a request", exception=ex, level=LEVEL.ERROR)
-            html_file = HTTPRequestHandler.html_template.format(title=self.page_title, content=ex)
+            html_file = HTTPRequestHandler.html_template.format(title=self.page_title, content=ex) if self.forward_exception_message else ""
             response_code = Constants.InternalServerError
             self.send_message(response_code, html_file)
         finally:
@@ -174,17 +176,18 @@ class HTTPRequestHandler(Base):
                 response_code = Constants.Ok
                 self.disable_cache = get_rules[self.path][1] or self.disable_cache
             except KnownError as ke:
-                html_file = self.html_template.format(title=self.page_title, content=ke.response.name)
                 response_code = ke.response
                 self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
             except CloseException:
                 await self.cleanup()
             except RequestException as rex:
-                html_file = self.html_template.format(title=self.page_title, content=rex)
+                if self.forward_exception_message:
+                    html_file = self.html_template.format(title=self.page_title, content=rex)
                 response_code = Constants.BadRequest
                 self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
             except Exception as ex:
-                html_file = self.html_template.format(title=self.page_title, content=ex)
+                if self.forward_exception_message:
+                    html_file = self.html_template.format(title=self.page_title, content=ex)
                 self.try_log(message=f"Exception during handling a GET request for {self.path}", exception=ex, level=LEVEL.ERROR)
             finally:
                 if not self.close_event.is_set():
@@ -234,11 +237,14 @@ class HTTPRequestHandler(Base):
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
-            result = self.html_template.format(title=self.page_title, content=rex)
+            if self.forward_exception_message:
+                result = self.html_template.format(title=self.page_title, content=rex)
             message_return = Constants.BadRequest
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
             message_return = Constants.InternalServerError
+            if self.forward_exception_message:
+                result = self.html_template.format(title=self.page_title, content=ex)
             self.try_log(message=f"Exception during handling a PUT request for {self.path}", exception=ex, level=LEVEL.ERROR)
         finally:
             if not self.close_event.is_set():
@@ -273,11 +279,14 @@ class HTTPRequestHandler(Base):
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
-            result = self.html_template.format(title=self.page_title, content=rex)
             message_return = Constants.BadRequest
+            if self.forward_exception_message:
+                result = self.html_template.format(title=self.page_title, content=rex)
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
             message_return = Constants.InternalServerError
+            if self.forward_exception_message:
+                result = self.html_template.format(title=self.page_title, content=ex)
             self.try_log(message=f"Exception during handling a POST request for {self.path}", exception=ex, level=LEVEL.ERROR)
         finally:
             if not self.close_event.is_set():

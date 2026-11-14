@@ -19,6 +19,8 @@ from smdb_web_server import HTMLServer, UrlData
 server = HTMLServer("127.0.0.1", 8080, title="Example server")
 ```
 
+There is a possibility to send the exception messages (other than [KnownError](#knownerror)) by setting the `forward_exception_message` to true.
+
 If the plaintext or JSON responses will use any specific encodings you can set the `response_charset` property when creating the HTMLServer. The default value is 'UTF-8'.
 
 IP restrictions can be enforced by a function passed in to `address_filter`. For example, a local IP restriction could look like the following:
