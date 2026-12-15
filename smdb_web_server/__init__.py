@@ -9,5 +9,6 @@ post_rules: Dict[str, Tuple[Union[Callable[[UrlData], Union[str, None]], Callabl
 TEMPLATES: Dict[str, str] = {}
 STATIC: Dict[str, str] = {}
 
+from .DirectoryWalker import DirectoryWalker
 from .HTTPRequestHandler import HTTPRequestHandler
 from .HTMLServer import HTMLServer
