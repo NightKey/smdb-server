@@ -23,7 +23,7 @@ class DirectoryWalker:
         items = self.__walk__(target_path)
         result: Dict[str, str] = {}
         for item in items:
-            name = path.basename(item)
+            name = path.basename(item).split(".")[0]
             result[name] = f"PATH|{item}"
         return result
 
