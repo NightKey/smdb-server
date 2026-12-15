@@ -6,7 +6,7 @@ class DirectoryWalker:
     root_path: str
 
     def __init__(self, root_path: str):
-        self.root_path = root_path
+        self.root_path = path.abspath(root_path)
 
     def __walk__(self, path_to_walk: str) -> List[str]:
         items : List[str] = []
