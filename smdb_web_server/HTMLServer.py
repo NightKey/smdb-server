@@ -105,7 +105,7 @@ class HTMLServer(Base):
             writer.close()
             return
         self.try_log(message=f'Accepted connection from {addr[0]}:{addr[1]}')
-        handler = HTTPRequestHandler(reader=reader, writer=writer, page_title=self.pageTitle, cwd=self.cwd, charset=self.charset, logger=self.logger, disable_cache=self.disable_cache, forward_exception_message=self.forward_exception_message)
+        handler = HTTPRequestHandler(reader=reader, writer=writer, source_address=addr[0], source_port=addr[1], page_title=self.pageTitle, cwd=self.cwd, charset=self.charset, logger=self.logger, disable_cache=self.disable_cache, forward_exception_message=self.forward_exception_message)
         await handler.handle_request()
 
     @async_wrapped

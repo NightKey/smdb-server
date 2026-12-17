@@ -22,9 +22,10 @@ class HTTPRequestHandler(Base):
             page_title: str,
             cwd: str,
             charset: str,
+            source_address: str,
+            source_port: int,
             logger: Union[Logger, None] = None,
             disable_cache: bool = False,
-            source_address: str = "",
             source_filter: Callable[[str], bool] = lambda _: True,
             forward_exception_message: bool = False,
     ) -> None:
@@ -42,6 +43,7 @@ class HTTPRequestHandler(Base):
         self.close_event = Event()
         self.disable_cache = disable_cache
         self.source_address = source_address
+        self.source_port = source_port
         self.source_filter = source_filter
         self.forward_exception_message = forward_exception_message
 
@@ -68,7 +70,7 @@ class HTTPRequestHandler(Base):
             if "Content-Length" in headers:
                 data = await self.reader.read(int(headers["Content-Length"]))
                 self.try_log(message=f"Data retried: {data}", level=LEVEL.TRACE)
-            self.data = UrlData(query, fragment, data, self.source_address, headers)
+            self.data = UrlData(query=query, fragment=fragment, data=data, source_address=self.source_address, source_port=self.source_port, headers=headers)
             self.try_log(message=f"Serving request from {self.source_address} with data: {self.data} and with path: {self.path}")
             if method == "GET":
                 await self.do_GET()
