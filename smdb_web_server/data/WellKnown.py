@@ -1,6 +1,6 @@
 from smdb_web_server.data.ResponseCode import ResponseCode
 
-class Constants:
+class WellKnown:
     Ok = ResponseCode(200, "Ok")
     OkNoResponse = ResponseCode(204, "No Content")
     NotFound = ResponseCode(404, "Not Found")

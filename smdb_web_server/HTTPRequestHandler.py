@@ -4,8 +4,8 @@ from json import dumps
 from threading import Event
 from typing import Dict, Union, Any, Callable, List
 
-from smdb_web_server import Timer, ResponseCode, UrlData, CloseException, Constants, KnownError, TEMPLATES, STATIC, \
-    get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException
+from smdb_web_server import Timer, ResponseCode, UrlData, CloseException, WellKnown, KnownError, TEMPLATES, STATIC, \
+    get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException, NotFoundException
 
 from smdb_logger import Logger, LEVEL
 
@@ -70,8 +70,8 @@ class HTTPRequestHandler(Base):
             if "Content-Length" in headers:
                 data = await self.reader.read(int(headers["Content-Length"]))
                 self.try_log(message=f"Data retried: {data}", level=LEVEL.TRACE)
-            self.data = UrlData(query=query, fragment=fragment, data=data, source_address=self.source_address, source_port=self.source_port, headers=headers)
-            self.try_log(message=f"Serving request from {self.source_address} with data: {self.data} and with path: {self.path}")
+            self.data = UrlData(path=self.path, query=query, fragment=fragment, data=data, source_address=self.source_address, source_port=self.source_port, headers=headers)
+            self.try_log(message=f"Serving request type {method} from {self.source_address} with data: {self.data} and with path: {self.path}")
             if method == "GET":
                 await self.do_GET()
             elif method == "PUT":
@@ -83,7 +83,7 @@ class HTTPRequestHandler(Base):
         except Exception as ex:
             self.try_log(message=f"Exception during handling request a request", exception=ex, level=LEVEL.ERROR)
             html_file = HTTPRequestHandler.html_template.format(title=self.page_title, content=ex) if self.forward_exception_message else ""
-            response_code = Constants.InternalServerError
+            response_code = WellKnown.InternalServerError
             self.send_message(response_code, html_file)
         finally:
             show_open_calls(self.try_trace)
@@ -95,7 +95,7 @@ class HTTPRequestHandler(Base):
             if key == "for" and not self.source_filter(value):
                 self.try_log(message=f"IP address {value} was refused by source filter")
                 html_file = HTTPRequestHandler.html_template.format(title=self.page_title,content="IP your IP address is not allowed")
-                response_code = Constants.Forbidden
+                response_code = WellKnown.Forbidden
                 self.send_message(response_code, html_file)
                 await self.cleanup()
                 return False
@@ -112,17 +112,22 @@ class HTTPRequestHandler(Base):
                 ret[item] = ""
         return ret
 
-    def __404__(self, do_get: Timer) -> None:
-        self.try_log(message="Sending 404 page.", level=LEVEL.DEBUG)
-        _404_time = Timer()
+    def __get_404__(self) -> str:
         _404_file = ""
         if "404" in TEMPLATES:
             _404_file = TEMPLATES["404"].format(title=self.page_title)
         else:
             _404_file = HTTPRequestHandler.html_template.format(title=self.page_title, content="404 NOT FOUND")
+        return _404_file
+
+
+    def __404__(self, do_get: Timer) -> None:
+        self.try_log(message="Sending 404 page.", level=LEVEL.DEBUG)
+        _404_time = Timer()
+        _404_file = self.__get_404__()
         _404_time.stop()
         do_get.stop()
-        self.send_message(Constants.NotFound, _404_file, f"full;dur={do_get}, process;dur={_404_time}")
+        self.send_message(WellKnown.NotFound, _404_file, f"full;dur={do_get}, process;dur={_404_time}")
 
     def render_static_file(self, name: str) -> Union[str, bytes, None]:
         return self._render_static_file(name=name, STATIC=STATIC)
@@ -145,7 +150,6 @@ class HTTPRequestHandler(Base):
             content_type = f"text/css;charset={self.charset}"
         if "js" in self.path:
             content_type = f"text/javascript;charset={self.charset}"
-        if payload is None: payload = ""
         cache_control = HTTPRequestHandler.cache_disabled_addition if self.disable_cache else ""
         data = HTTPRequestHandler.http_header.format(
             version_info=self.version,
@@ -162,30 +166,33 @@ class HTTPRequestHandler(Base):
     @async_wrapped
     async def do_GET(self) -> None:
         do_get = Timer()
-        if self.path in get_rules.keys():
+        if self.path in get_rules.keys() or (not self.path.startswith("/static") and not self.path == "/favicon.ico" and "*" in get_rules.keys()):
+            handler_key = self.path if self.path in get_rules.keys() else "*"
             get_rules_time = Timer()
             html_file = ""
-            response_code: ResponseCode = Constants.InternalServerError
-            self.try_log(message=f"Calling GET {self.path} with params: {self.data}", level=LEVEL.DEBUG)
+            response_code: ResponseCode = WellKnown.InternalServerError
+            self.try_log(message=f"Calling GET {handler_key} with params: {self.data}", level=LEVEL.DEBUG)
             try:
                 if self.data is None:
                     raise RequestException(f"GET request does not have data: {self.path}")
-                callback = get_rules[self.path][0]
-                if inspect.iscoroutinefunction(callback):
-                    html_file = await callback(self.data)
-                else:
-                    html_file = callback(self.data)
-                response_code = Constants.Ok
-                self.disable_cache = get_rules[self.path][1] or self.disable_cache
+                callback = get_rules[handler_key][0]
+                html_file = callback(self.data)
+                if inspect.iscoroutine(html_file):
+                    html_file = await html_file
+                response_code = WellKnown.Ok
+                self.disable_cache = get_rules[handler_key][1] or self.disable_cache
             except KnownError as ke:
                 response_code = ke.response
                 self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
+            except NotFoundException as ne:
+                response_code = WellKnown.NotFound
+                html_file = self.__get_404__()
             except CloseException:
                 await self.cleanup()
             except RequestException as rex:
                 if self.forward_exception_message:
                     html_file = self.html_template.format(title=self.page_title, content=rex)
-                response_code = Constants.BadRequest
+                response_code = WellKnown.BadRequest
                 self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
             except Exception as ex:
                 if self.forward_exception_message:
@@ -207,7 +214,7 @@ class HTTPRequestHandler(Base):
                 return
             static.stop()
             do_get.stop()
-            self.send_message(Constants.Ok, html_file, f"full;dur={do_get}, process;dur={static}")
+            self.send_message(WellKnown.Ok, html_file, f"full;dur={do_get}, process;dur={static}")
             return
 
         self.__404__(do_get)
@@ -215,36 +222,38 @@ class HTTPRequestHandler(Base):
     @async_wrapped
     async def do_PUT(self) -> None:
         do_put = Timer()
-        if self.path not in put_rules.keys():
+        if self.path not in put_rules.keys() and "*" in put_rules.keys():
             self.__404__(do_put)
             return
         self.try_log(message=f"Calling PUT {self.path}", level=LEVEL.DEBUG)
-        message_return: ResponseCode = Constants.InternalServerError
+        message_return: ResponseCode = WellKnown.InternalServerError
         result = ""
+        put_key = self.path if self.path in put_rules.keys() else "*"
         try:
             if self.data is None:
                 raise RequestException(f"PUT request does not have data: {self.path}")
-            callback = put_rules[self.path][0]
-            if inspect.iscoroutinefunction(callback):
-                result = await callback(self.data)
-            else:
-                result = callback(self.data)
+            callback = put_rules[put_key][0]
+            result = callback(self.data)
+            if inspect.iscoroutine(result):
+                result = await result
             if result is None:
-                message_return = Constants.OkNoResponse
+                message_return = WellKnown.OkNoResponse
                 result = ""
-            self.disable_cache = put_rules[self.path][1] or self.disable_cache
+            self.disable_cache = put_rules[put_key][1] or self.disable_cache
         except KnownError as ke:
             message_return = ke.response
             self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
+        except NotFoundException as ne:
+            message_return = WellKnown.NotFound
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=rex)
-            message_return = Constants.BadRequest
+            message_return = WellKnown.BadRequest
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
-            message_return = Constants.InternalServerError
+            message_return = WellKnown.InternalServerError
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=ex)
             self.try_log(message=f"Exception during handling a PUT request for {self.path}", exception=ex, level=LEVEL.ERROR)
@@ -256,37 +265,39 @@ class HTTPRequestHandler(Base):
     @async_wrapped
     async def do_POST(self) -> None:
         do_post = Timer()
-        if self.path not in post_rules.keys():
+        if self.path not in post_rules.keys() and "*" in post_rules.keys():
             self.__404__(do_post)
             return
         self.try_log(message=f"Calling POST {self.path}", level=LEVEL.DEBUG)
-        message_return: ResponseCode = Constants.InternalServerError
+        message_return: ResponseCode = WellKnown.InternalServerError
         result = ""
+        post_key = self.path if self.path in post_rules.keys() else "*"
         try:
             if self.data is None:
                 raise RequestException(f"POST request does not have data: {self.path}")
-            callback = post_rules[self.path][0]
-            if inspect.iscoroutinefunction(callback):
-                result = await callback(self.data)
-            else:
-                result = callback(self.data)
+            callback = post_rules[post_key][0]
+            result = callback(self.data)
+            if inspect.iscoroutine(result):
+                result = await result
             if result is None:
-                message_return = Constants.OkNoResponse
+                message_return = WellKnown.OkNoResponse
                 result = ""
-            message_return = Constants.Ok
-            self.disable_cache = post_rules[self.path][1] or self.disable_cache
+            message_return = WellKnown.Ok
+            self.disable_cache = post_rules[post_key][1] or self.disable_cache
         except KnownError as ke:
             message_return = ke.response
             self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
+        except NotFoundException as ne:
+            message_return = WellKnown.NotFound
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
-            message_return = Constants.BadRequest
+            message_return = WellKnown.BadRequest
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=rex)
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
-            message_return = Constants.InternalServerError
+            message_return = WellKnown.InternalServerError
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=ex)
             self.try_log(message=f"Exception during handling a POST request for {self.path}", exception=ex, level=LEVEL.ERROR)

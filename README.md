@@ -9,6 +9,7 @@ An easy to use, not secured web server, because I don't like the other options, 
 |  [Put Handler](#put-handler)  |
 | [Post Handler](#post-handler) |
 |         [Data](#data)         |
+| [DirectoryWalker](#directorywalker) |
 
 ## Usage
 
@@ -75,6 +76,9 @@ def help_handler(url_data: UrlData) -> str:
 
 This will send the no_cache flag in the header of the message.
 To do this with the whole application, set the same flag to true, when instantiating the server.
+
+There is a catch-all for all handlers. Creating a rule with "*" as a rule will handle all incoming requests of that type that don't have a handler.
+All fetchers can fail with [NotFoundException](#notfoundexception) resulting a standard 404 return value.
 
 ## GET handler
 
@@ -196,6 +200,16 @@ def fail(_):
     raise KnownError("Reason", 405)
 ```
 
+### NotFoundError
+
+This error can be used to return a standard 404 response.
+
+```pycon
+from smdb_web_server import NotFoundException
+def not_found(_):
+    raise NotFoundException()
+```
+
 ### Protocol
 
 This is a simple enum class to use with `add_url_rule` to determine the protocol to be used
@@ -205,9 +219,16 @@ Values: `Get`, `Put`, `Post`
 ### UrlData
 
 This dataclass contains the following fields, either filled or containing `None`:
-
+ 
+ - path: `String` object (Path after the first '/' in the URL)
  - fragment: `String` object (Data following the `#` in the URL)
  - query: `Dictionary` with string keys and values (Data following the `?` in the URL). The key will be the part following the `?` or `&` characters, and the value will be the part after the `=` sign. If there is no value, `None` will be used as a value in the dictionary.
  - data: `Bytes` object (Payload of the request, if available)
- - source: `String` object (source adders of the request)
+ - source_address: `String` object (source adders of the request)
+ - source_port: `String` object (source port of the request)
  - headers: `Dictionary` with string keys and values (The request's headers)
+
+
+## DirectoryWalker
+
+This class can be used to build up the static and template files from the folders. This class makes sure route can't get out of the originally set root path. 
