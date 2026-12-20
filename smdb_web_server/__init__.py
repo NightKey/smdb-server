@@ -11,4 +11,4 @@ STATIC: Dict[str, str] = {}
 
 from .DirectoryWalker import DirectoryWalker
 from .HTTPRequestHandler import HTTPRequestHandler
-from .Server import Server
+from .Server import Server, HTMLServer

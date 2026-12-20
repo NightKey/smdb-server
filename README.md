@@ -203,7 +203,7 @@ Both settings are needed together:
  - If `enable_websocket_server` is true but there is no `websocket_callback`, websockets stay disabled and an error is logged.
  - If there is a `websocket_callback` but `enable_websocket_server` is false, the callback is ignored and a warning is logged.
 
-When a connection tries to upgrade to a websocket connection, it will be handed over to websockets, and the messages will be handled through the server. Every connection gets its own `uuid` (a string), which is passed to `websocket_callback` together with each incoming message. If websockets are disabled, the connection is closed with the reason "Websocket server is disabled".
+When a connection tries to upgrade to a websocket connection, it will be handed over to websockets, and the messages will be handled through the server. Every connection gets its own `uuid`, which is passed to `websocket_callback` together with each incoming message. If websockets are disabled, the connection is closed with the reason "Websocket server is disabled". 
 
 When a connection is closed, `websocket_callback` will be called with `None` as message. This also happens for every open connection when the server is stopped. When the server is stopped, the messages still waiting to be sent are sent first, then the connections are closed with the reason "Server closed".
 
