@@ -1,5 +1,5 @@
 from typing import List, Dict
-from os import path, listdir
+from os import path, listdir, readlink
 
 
 class DirectoryWalker:
@@ -34,6 +34,8 @@ class DirectoryWalker:
         :return: None
         """
         real_path = path.abspath(path_to_check)
+        if path.islink(real_path):
+            real_path = path.abspath(readlink(real_path))
         if not path.exists(real_path):
             raise FileNotFoundError(f"Path {path_to_check} does not exist")
         if path.commonpath([self.root_path, real_path]) != self.root_path:

@@ -2,6 +2,7 @@
 requires = [
     "setuptools>=42",
     "wheel",
-    "smdb_logger"
+    "smdb_logger",
+    "websockets"
 ]
 build-backend = "setuptools.build_meta"

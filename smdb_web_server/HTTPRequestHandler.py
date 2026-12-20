@@ -2,13 +2,16 @@ import asyncio
 import inspect
 from json import dumps
 from threading import Event
-from typing import Dict, Union, Any, Callable, List
-
-from smdb_web_server import Timer, ResponseCode, UrlData, CloseException, WellKnown, KnownError, TEMPLATES, STATIC, \
-    get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException, NotFoundException
+from typing import Dict, Union, Any, Callable, List, Coroutine
 
 from smdb_logger import Logger, LEVEL
+from websockets import ServerProtocol
+from websockets.asyncio.server import serve, ServerConnection
 
+from . import Timer, ResponseCode, UrlData, CloseException, WellKnown, KnownError, TEMPLATES, STATIC, get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException, NotFoundException
+
+async def empty(_) -> None:
+    pass
 
 class HTTPRequestHandler(Base):
     html_template: str = "<html><head><link rel='stylesheet' href='/static/style.css' /><title>{title}</title></head><body>{content}</body></html>"
@@ -28,6 +31,7 @@ class HTTPRequestHandler(Base):
             disable_cache: bool = False,
             source_filter: Callable[[str], bool] = lambda _: True,
             forward_exception_message: bool = False,
+            add_connection_callback: Callable[[ServerConnection], Coroutine[Any, Any, None]] = empty
     ) -> None:
         super().__init__(
             logger=logger,
@@ -46,9 +50,15 @@ class HTTPRequestHandler(Base):
         self.source_port = source_port
         self.source_filter = source_filter
         self.forward_exception_message = forward_exception_message
+        self.add_connection_callback = add_connection_callback
+
+    @async_wrapped
+    async def handle_new_connection(self, connection: ServerConnection) -> None:
+        await self.add_connection_callback(connection)
 
     @async_wrapped
     async def handle_request(self):
+        writer_handed_over = False
         try:
             tmp = await self.reader.readuntil("\r\n\r\n".encode())
             tmp = tmp.decode().split("\r\n")
@@ -64,6 +74,17 @@ class HTTPRequestHandler(Base):
                 query = self.get_query_items(tmp_path[-1])
             self.path = tmp_path[0]
             headers = {head.split(": ")[0]: head.split(": ")[1] for head in tmp[1:] if head != ''}
+
+            if headers.get("Upgrade", "").lower() == "websocket":
+                server = await serve(self.handle_new_connection)
+                connection = ServerConnection(ServerProtocol(), server, close_timeout=10)
+                transport = self.writer.transport
+                transport.set_protocol(connection)
+                connection.connection_made(transport)
+                connection.data_received("\r\n".join(tmp).encode())
+                writer_handed_over = True
+                return
+
             if "Forwarded" in headers.keys() and not await self.proxy_user_allowed(headers["Forwarded"].split(";")): return
             self.try_log(message=f"Headers retried: {headers}", level=LEVEL.DEBUG)
             data = b''
@@ -86,6 +107,8 @@ class HTTPRequestHandler(Base):
             response_code = WellKnown.InternalServerError
             self.send_message(response_code, html_file)
         finally:
+            if not writer_handed_over:
+                self.writer.close()
             show_open_calls(self.try_trace)
 
     @async_wrapped
@@ -106,8 +129,8 @@ class HTTPRequestHandler(Base):
     def get_query_items(self, items: str) -> Dict[str, str]:
         ret = {}
         for item in items.split("&"):
-            if len(item.split("=")) == 2:
-                ret[item.split("=")[0]] = item.split("=")[1]
+            if len(item.split("=")) >= 2:
+                ret[item.split("=")[0]] = "=".join(item.split("=")[1:])
             else:
                 ret[item] = ""
         return ret
@@ -222,7 +245,7 @@ class HTTPRequestHandler(Base):
     @async_wrapped
     async def do_PUT(self) -> None:
         do_put = Timer()
-        if self.path not in put_rules.keys() and "*" in put_rules.keys():
+        if self.path not in put_rules.keys() and "*" not in put_rules.keys():
             self.__404__(do_put)
             return
         self.try_log(message=f"Calling PUT {self.path}", level=LEVEL.DEBUG)
@@ -234,6 +257,7 @@ class HTTPRequestHandler(Base):
                 raise RequestException(f"PUT request does not have data: {self.path}")
             callback = put_rules[put_key][0]
             result = callback(self.data)
+            message_return = WellKnown.Ok
             if inspect.iscoroutine(result):
                 result = await result
             if result is None:
@@ -265,7 +289,7 @@ class HTTPRequestHandler(Base):
     @async_wrapped
     async def do_POST(self) -> None:
         do_post = Timer()
-        if self.path not in post_rules.keys() and "*" in post_rules.keys():
+        if self.path not in post_rules.keys() and "*" not in post_rules.keys():
             self.__404__(do_post)
             return
         self.try_log(message=f"Calling POST {self.path}", level=LEVEL.DEBUG)
@@ -277,12 +301,12 @@ class HTTPRequestHandler(Base):
                 raise RequestException(f"POST request does not have data: {self.path}")
             callback = post_rules[post_key][0]
             result = callback(self.data)
+            message_return = WellKnown.Ok
             if inspect.iscoroutine(result):
                 result = await result
             if result is None:
                 message_return = WellKnown.OkNoResponse
                 result = ""
-            message_return = WellKnown.Ok
             self.disable_cache = post_rules[post_key][1] or self.disable_cache
         except KnownError as ke:
             message_return = ke.response
