@@ -1,4 +1,5 @@
 import asyncio
+from gc import callbacks
 from queue import Queue
 from threading import Event, Thread, Lock
 from typing import Callable, Dict, Optional, Any, List, Coroutine, Union, Literal, overload
@@ -92,15 +93,17 @@ class Server(Base):
 
     @overload
     @staticmethod
-    def add_url_rule(rule: str, callback: GetCallbackHandler, protocol: Literal[Protocol.Get] = Protocol.Get, disable_cache: bool = False) -> None:...
+    def add_url_rule(rule: str, callback: GetCallbackHandler, protocol: Literal[Protocol.Get], disable_cache: bool = False) -> None:...
     @overload
     @staticmethod
     def add_url_rule(rule: str, callback: CallbackHandler, protocol: Literal[Protocol.Put, Protocol.Post], disable_cache: bool = False) -> None:...
     @overload
     @staticmethod
-    def add_url_rule(rule: str, callback: CallbackHandler, protocol: Protocol = Protocol.Get, disable_cache: bool = False) -> None:...
+    def add_url_rule(rule: str, callback: CallbackHandler, protocol: Optional[Protocol] = Protocol.Get, disable_cache: bool = False) -> None:...
     @staticmethod
-    def add_url_rule(rule: str, callback: CallbackHandler, protocol: Protocol = Protocol.Get, disable_cache: bool = False) -> None:
+    def add_url_rule(rule: str, callback: CallbackHandler, protocol: Optional[Protocol] = None, disable_cache: bool = False) -> None:
+        if protocol is None:
+            protocol = callback.protocol if hasattr(callback, "protocol") else Protocol.Get
         if protocol == Protocol.Get:
             get_rules[rule] = (callback, disable_cache)
         elif protocol == Protocol.Put:
@@ -109,7 +112,7 @@ class Server(Base):
             post_rules[rule] = (callback, disable_cache)
 
     @classmethod
-    def as_url_rule(cls, rule: Optional[str] = None, protocol: Protocol = Protocol.Get, disable_cache: bool = False) -> Any:
+    def as_url_rule(cls, rule: Optional[str] = None, protocol: Optional[Protocol] = None, disable_cache: bool = False) -> Any:
         def decorator(callback: CallbackHandler):
             cls.add_url_rule(rule or callback.__name__, callback, protocol, disable_cache)
             return callback

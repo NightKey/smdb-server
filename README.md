@@ -1,3 +1,5 @@
+from smdb_web_server import Serverfrom smdb_web_server import Protocol
+
 # SMDB Web Server
 An easy to use, not secured web server, because I don't like the other options, and I like to create my own solutions most of the time.
 
@@ -110,6 +112,15 @@ To do this with the whole application, set the same flag to true, when instantia
 All handlers can fail with a [KnownError](#knownerror) exception, which will result in a user controlled return code and reason. They can also fail with [NotFoundException](#notfoundexception), resulting in a standard 404 return value.
 
 There is a catch-all for all handlers. Creating a rule with "*" as a rule will handle all incoming requests of that type that don't have a handler.
+
+> Handlers can be decorated with the protocol they support:
+> ```python
+> @Protocol.Post
+> def post_handler(url_data: UrlData) -> None:
+>  [...]
+> 
+> server.add_url_rule("rule", post_handler)
+> ```
 
 ### Starting and stopping
 

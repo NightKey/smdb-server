@@ -25,7 +25,7 @@ from uuid import uuid4
 
 from websockets import ConnectionClosedError, ConnectionClosedOK
 
-from smdb_web_server import Server, Protocol, TEMPLATES, STATIC, get_rules, put_rules, post_rules
+from smdb_web_server import Server, Protocol, TEMPLATES, STATIC, get_rules, put_rules, post_rules, UrlData
 from smdb_logger import Logger, LEVEL
 
 SERVER_MODULE = sys.modules[Server.__module__]
@@ -173,12 +173,17 @@ class TestConstruction(ServerTestCase):
 # --------------------------------------------------------------------------- URL rules
 
 class TestUrlRules(ServerTestCase):
+
+    @Protocol.Post
+    def post_none_handler(self, data: UrlData) -> None:
+        return None
+
     async def test_default_protocol_is_get(self):
         callback = lambda data: "x"
         Server.add_url_rule("/a", callback)
         self.assertEqual(get_rules["/a"], (callback, False))
-        self.assertNotIn("/a", put_rules)
-        self.assertNotIn("/a", post_rules)
+        self.assertEqual(put_rules, {})
+        self.assertEqual(post_rules, {})
 
     async def test_put_and_post_rules_go_to_their_own_tables(self):
         put_cb, post_cb = lambda data: None, lambda data: None
@@ -187,6 +192,12 @@ class TestUrlRules(ServerTestCase):
         self.assertEqual(put_rules["/p"], (put_cb, False))
         self.assertEqual(post_rules["/q"], (post_cb, False))
         self.assertEqual(get_rules, {})
+
+    async def test_protocol_decorator_works(self):
+        Server.add_url_rule("/qd", self.post_none_handler)
+        self.assertEqual(post_rules["/qd"], (self.post_none_handler, False))
+        self.assertEqual(get_rules, {})
+        self.assertEqual(put_rules, {})
 
     async def test_disable_cache_flag_is_stored_with_the_callback(self):
         callback = lambda data: "x"
