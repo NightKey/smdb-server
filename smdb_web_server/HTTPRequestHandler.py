@@ -206,6 +206,7 @@ class HTTPRequestHandler(Base):
                 self.disable_cache = get_rules[handler_key][1] or self.disable_cache
             except KnownError as ke:
                 response_code = ke.response
+                html_file = ""
                 self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
             except NotFoundException as ne:
                 response_code = WellKnown.NotFound
@@ -215,11 +216,15 @@ class HTTPRequestHandler(Base):
             except RequestException as rex:
                 if self.forward_exception_message:
                     html_file = self.html_template.format(title=self.page_title, content=rex)
+                else:
+                    html_file = ""
                 response_code = WellKnown.BadRequest
                 self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
             except Exception as ex:
                 if self.forward_exception_message:
                     html_file = self.html_template.format(title=self.page_title, content=ex)
+                else:
+                    html_file = ""
                 self.try_log(message=f"Exception during handling a GET request for {self.path}", exception=ex, level=LEVEL.ERROR)
             finally:
                 if not self.close_event.is_set():
@@ -266,20 +271,26 @@ class HTTPRequestHandler(Base):
             self.disable_cache = put_rules[put_key][1] or self.disable_cache
         except KnownError as ke:
             message_return = ke.response
+            result = ""
             self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
         except NotFoundException as ne:
             message_return = WellKnown.NotFound
+            result = ""
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=rex)
+            else:
+                result = ""
             message_return = WellKnown.BadRequest
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
             message_return = WellKnown.InternalServerError
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=ex)
+            else:
+                result = ""
             self.try_log(message=f"Exception during handling a PUT request for {self.path}", exception=ex, level=LEVEL.ERROR)
         finally:
             if not self.close_event.is_set():
@@ -310,20 +321,26 @@ class HTTPRequestHandler(Base):
             self.disable_cache = post_rules[post_key][1] or self.disable_cache
         except KnownError as ke:
             message_return = ke.response
+            result = ""
             self.try_log(message=f"Known Exception: {ke}", level=LEVEL.WARNING)
         except NotFoundException as ne:
             message_return = WellKnown.NotFound
+            result = ""
         except CloseException:
             await self.cleanup()
         except RequestException as rex:
             message_return = WellKnown.BadRequest
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=rex)
+            else:
+                result = ""
             self.try_log(message=f"Request Exception: {rex}", level=LEVEL.WARNING)
         except Exception as ex:
             message_return = WellKnown.InternalServerError
             if self.forward_exception_message:
                 result = self.html_template.format(title=self.page_title, content=ex)
+            else:
+                result = ""
             self.try_log(message=f"Exception during handling a POST request for {self.path}", exception=ex, level=LEVEL.ERROR)
         finally:
             if not self.close_event.is_set():
