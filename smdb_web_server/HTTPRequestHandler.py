@@ -5,10 +5,10 @@ from threading import Event
 from typing import Dict, Union, Any, Callable, List, Coroutine
 
 from smdb_logger import Logger, LEVEL
-from websockets import ServerProtocol
-from websockets.asyncio.server import serve, ServerConnection
+from websockets import ServerProtocol, State
+from websockets.asyncio.server import ServerConnection
 
-from . import Timer, ResponseCode, UrlData, CloseException, WellKnown, KnownError, TEMPLATES, STATIC, get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException, NotFoundException
+from . import Timer, ResponseCode, UrlData, CloseException, WellKnown, KnownError, TEMPLATES, STATIC, get_rules, put_rules, post_rules, async_wrapped, Base, wrapped, show_open_calls, RequestException, NotFoundException, HandoverServer
 
 async def empty(_) -> None:
     pass
@@ -54,13 +54,29 @@ class HTTPRequestHandler(Base):
 
     @async_wrapped
     async def handle_new_connection(self, connection: ServerConnection) -> None:
+        try:
+            async with asyncio.timeout(10):
+                await connection.handshake()
+        except Exception as e:
+            self.try_log(message="Websocket handshake failed", exception=e, level=LEVEL.ERROR)
+            await connection.close()
+            return
+        if connection.state is not State.OPEN:
+            await connection.close()
+            return
+        connection.start_keepalive()
         await self.add_connection_callback(connection)
+
+    @async_wrapped
+    async def create_server(self) -> asyncio.Server:
+        raise RuntimeError("This Server only handles connections handed over by the HTTP server")
 
     @async_wrapped
     async def handle_request(self):
         writer_handed_over = False
         try:
             tmp = await self.reader.readuntil("\r\n\r\n".encode())
+            self.try_trace(message=f"Incoming request: {tmp}")
             tmp = tmp.decode().split("\r\n")
             method, tmp_path, _ = tmp[0].split(" ")
             tmp_path = tmp_path.split("#")
@@ -76,7 +92,8 @@ class HTTPRequestHandler(Base):
             headers = {head.split(": ")[0]: head.split(": ")[1] for head in tmp[1:] if head != ''}
 
             if headers.get("Upgrade", "").lower() == "websocket":
-                server = await serve(self.handle_new_connection)
+                self.try_trace(message="Client requested upgrade to websocket")
+                server = HandoverServer(handler=self.handle_new_connection)
                 connection = ServerConnection(ServerProtocol(), server, close_timeout=10)
                 transport = self.writer.transport
                 transport.set_protocol(connection)
@@ -89,7 +106,7 @@ class HTTPRequestHandler(Base):
             self.try_log(message=f"Headers retried: {headers}", level=LEVEL.DEBUG)
             data = b''
             if "Content-Length" in headers:
-                data = await self.reader.read(int(headers["Content-Length"]))
+                data = await self.reader.readexactly(int(headers["Content-Length"]))
                 self.try_log(message=f"Data retried: {data}", level=LEVEL.TRACE)
             self.data = UrlData(path=self.path, query=query, fragment=fragment, data=data, source_address=self.source_address, source_port=self.source_port, headers=headers)
             self.try_log(message=f"Serving request type {method} from {self.source_address} with data: {self.data} and with path: {self.path}")
@@ -183,8 +200,8 @@ class HTTPRequestHandler(Base):
             timing=timing
         )
         self.try_log(message=f"Sending data: {data} with payload: {payload}", level=LEVEL.TRACE)
-        self.writer.write(data.encode())
-        self.writer.write(payload.encode() if not isinstance(payload, bytes) else payload)
+        self.writer.write(data.encode(encoding=self.charset))
+        self.writer.write(payload.encode(encoding=self.charset) if not isinstance(payload, bytes) else payload)
 
     @async_wrapped
     async def do_GET(self) -> None:

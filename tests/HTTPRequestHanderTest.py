@@ -15,7 +15,10 @@ import json
 import sys
 import unittest
 from typing import Dict, Optional
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+from smdb_logger import LEVEL
+from websockets import State
 
 from smdb_web_server import (
     HTTPRequestHandler, WellKnown, KnownError, CloseException, RequestException,
@@ -23,7 +26,7 @@ from smdb_web_server import (
 )
 
 # The module that defines HTTPRequestHandler, used to patch names it imported
-# (serve, ServerConnection, ServerProtocol).
+# (Server, ServerConnection, ServerProtocol).
 HANDLER_MODULE = sys.modules[HTTPRequestHandler.__module__]
 
 
@@ -625,11 +628,6 @@ class TestCleanup(HandlerTestCase):
         self.assertTrue(self.writer.closed)
 
     async def test_connection_is_closed_after_a_normal_response(self):
-        # Responses are HTTP/1.0 style (one request per connection) but the
-        # handler never closes the writer on the success path, so every
-        # request leaks a server-side connection. On Python 3.12.1+ that also
-        # makes asyncio.Server.wait_closed(), and therefore Server.stop(),
-        # wait forever once any request has been served.
         get_rules["/x"] = (lambda data: "ok", False)
         await self.request(http("GET", "/x"))
         self.assertTrue(self.writer.closed)
@@ -647,14 +645,14 @@ UPGRADE_HEADERS = {
 
 class TestWebsocketHandover(HandlerTestCase):
     def patched_websockets(self):
-        """Patches serve / ServerConnection / ServerProtocol inside the handler module."""
+        """Patches HandoverServer / ServerConnection / ServerProtocol inside the handler module."""
         self.fake_server = MagicMock(name="ws_server")
         self.fake_connection = MagicMock(name="ws_connection")
-        self.serve = AsyncMock(return_value=self.fake_server)
-        self.connection_cls = MagicMock(return_value=self.fake_connection)
+        self.server_cls = MagicMock(name="HandoverServer", return_value=self.fake_server)
+        self.connection_cls = MagicMock(name="ServerConnection", return_value=self.fake_connection)
         self.protocol_cls = MagicMock(name="ServerProtocol")
         stack = [
-            patch.object(HANDLER_MODULE, "serve", self.serve),
+            patch.object(HANDLER_MODULE, "HandoverServer", self.server_cls),
             patch.object(HANDLER_MODULE, "ServerConnection", self.connection_cls),
             patch.object(HANDLER_MODULE, "ServerProtocol", self.protocol_cls),
         ]
@@ -662,20 +660,43 @@ class TestWebsocketHandover(HandlerTestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
+    @staticmethod
+    def make_connection(state=State.OPEN) -> MagicMock:
+        connection = MagicMock(name="connection")
+        connection.state = state
+        connection.handshake = AsyncMock(name="handshake")
+        connection.close = AsyncMock(name="close")
+        connection.start_keepalive = MagicMock(name="start_keepalive")
+        return connection
+
+    @staticmethod
+    def logged_levels(try_log) -> list:
+        return [entry.kwargs.get("level") for entry in try_log.call_args_list]
+
     async def test_upgrade_request_is_handed_to_websockets(self):
         self.patched_websockets()
         raw = http("GET", "/ws", UPGRADE_HEADERS)
         response = await self.request(raw)
-
-        self.serve.assert_awaited_once()
+        self.server_cls.assert_called_once_with(handler=self.handler.handle_new_connection)
         self.connection_cls.assert_called_once_with(self.protocol_cls.return_value, self.fake_server, close_timeout=10)
         self.writer.transport.set_protocol.assert_called_once_with(self.fake_connection)
         self.fake_connection.connection_made.assert_called_once_with(self.writer.transport)
         # the request that was already consumed is replayed byte for byte
         self.fake_connection.data_received.assert_called_once_with(raw)
-        # the HTTP handler itself writes nothing; websockets sends the 101
+        # the HTTP handler itself writes nothing; the websocket handler answers with the 101
         self.assertEqual(response.status_line, "")
         self.assertFalse(self.writer.closed)
+
+    async def test_the_transport_is_taken_over_before_the_request_is_replayed(self):
+        self.patched_websockets()
+        raw = http("GET", "/ws", UPGRADE_HEADERS)
+        handler = self.build_handler(raw)
+        events = []
+        self.writer.transport.set_protocol.side_effect = lambda connection: events.append("set_protocol")
+        self.fake_connection.connection_made.side_effect = lambda transport: events.append("connection_made")
+        self.fake_connection.data_received.side_effect = lambda data: events.append("data_received")
+        await handler.handle_request()
+        self.assertEqual(["set_protocol", "connection_made", "data_received"], events)
 
     async def test_upgrade_value_is_matched_case_insensitively(self):
         self.patched_websockets()
@@ -694,28 +715,111 @@ class TestWebsocketHandover(HandlerTestCase):
         get_rules["/x"] = (lambda data: "plain", False)
         response = await self.request(http("GET", "/x", {"Upgrade": "h2c"}))
         self.assertEqual(response.text, "plain")
-        self.serve.assert_not_awaited()
+        self.server_cls.assert_not_called()
         self.writer.transport.set_protocol.assert_not_called()
 
     async def test_plain_requests_never_touch_the_websocket_machinery(self):
         self.patched_websockets()
         get_rules["/x"] = (lambda data: "plain", False)
         await self.request(http("GET", "/x"))
-        self.serve.assert_not_awaited()
+        self.server_cls.assert_not_called()
         self.connection_cls.assert_not_called()
+
+    # ---- handle_new_connection: websockets calls it for every connection, before the opening handshake
+
+    async def test_the_handler_performs_the_handshake_before_registering_the_connection(self):
+        events = []
+        connection = self.make_connection()
+        connection.handshake.side_effect = lambda: events.append("handshake")
+        connection.start_keepalive.side_effect = lambda: events.append("start_keepalive")
+        callback = AsyncMock(side_effect=lambda c: events.append("registered"))
+        handler = self.build_handler(add_connection_callback=callback)
+        await handler.handle_new_connection(connection)
+        self.assertEqual(["handshake", "start_keepalive", "registered"], events)
+        connection.handshake.assert_awaited_once_with()
 
     async def test_new_connections_are_forwarded_to_the_callback(self):
         callback = AsyncMock()
         handler = self.build_handler(add_connection_callback=callback)
-        connection = MagicMock(name="connection")
+        connection = self.make_connection()
         await handler.handle_new_connection(connection)
         callback.assert_awaited_once_with(connection)
 
-    async def test_default_connection_callback_can_be_awaited(self):
-        # The default is `lambda _: Coroutine` (typing.Coroutine, a class, not a
-        # coroutine), so awaiting it raises TypeError. Use an async no-op instead.
+    async def test_a_successful_handshake_leaves_the_connection_open(self):
+        handler = self.build_handler(add_connection_callback=AsyncMock())
+        connection = self.make_connection()
+        await handler.handle_new_connection(connection)
+        connection.close.assert_not_awaited()
+
+    async def test_a_failed_handshake_closes_the_connection_and_is_logged(self):
+        connection = self.make_connection()
+        connection.handshake.side_effect = RuntimeError("bad request")
+        callback = AsyncMock()
+        handler = self.build_handler(add_connection_callback=callback)
+        with patch.object(handler, "try_log") as try_log:
+            await handler.handle_new_connection(connection)
+        connection.close.assert_awaited_once()
+        callback.assert_not_awaited()
+        connection.start_keepalive.assert_not_called()
+        self.assertIn(LEVEL.ERROR, self.logged_levels(try_log))
+
+    async def test_a_handshake_that_takes_too_long_is_abandoned(self):
+        connection = self.make_connection()
+        connection.handshake.side_effect = asyncio.Event().wait  # never completes
+        callback = AsyncMock()
+        handler = self.build_handler(add_connection_callback=callback)
+        real_timeout = asyncio.timeout
+        with patch.object(HANDLER_MODULE.asyncio, "timeout", lambda delay: real_timeout(0.05)):
+            await asyncio.wait_for(handler.handle_new_connection(connection), timeout=2)
+        connection.close.assert_awaited_once()
+        callback.assert_not_awaited()
+
+    async def test_the_handshake_is_given_ten_seconds(self):
+        seen = []
+        real_timeout = asyncio.timeout
+
+        def recording_timeout(delay):
+            seen.append(delay)
+            return real_timeout(delay)
+
         handler = self.build_handler()
-        await handler.handle_new_connection(MagicMock())
+        with patch.object(HANDLER_MODULE.asyncio, "timeout", recording_timeout):
+            await handler.handle_new_connection(self.make_connection())
+        self.assertEqual([10], seen)
+
+    async def test_a_rejected_handshake_closes_the_connection(self):
+        # The handshake can finish without opening the connection, for example when the request was refused.
+        for state in (State.CONNECTING, State.CLOSING, State.CLOSED):
+            with self.subTest(state=state):
+                connection = self.make_connection(state=state)
+                callback = AsyncMock()
+                handler = self.build_handler(add_connection_callback=callback)
+                await handler.handle_new_connection(connection)
+                connection.close.assert_awaited_once()
+                callback.assert_not_awaited()
+                connection.start_keepalive.assert_not_called()
+
+    async def test_default_connection_callback_can_be_awaited(self):
+        handler = self.build_handler()
+        await handler.handle_new_connection(self.make_connection())
+
+
+class TestHandoverServer(unittest.IsolatedAsyncioTestCase):
+    """The websockets Server used for connections the HTTP server has already accepted."""
+
+    @staticmethod
+    def make(**kwargs):
+        return HANDLER_MODULE.HandoverServer(handler=AsyncMock(), **kwargs)
+
+    async def test_it_reports_serving_by_default(self):
+        self.assertTrue(self.make().is_serving())
+
+    async def test_it_asks_the_given_function_whether_it_is_serving(self):
+        serving = [True]
+        server = self.make(is_serving=lambda: serving[0])
+        self.assertTrue(server.is_serving())
+        serving[0] = False
+        self.assertFalse(server.is_serving())
 
 
 def run():

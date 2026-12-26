@@ -1,5 +1,3 @@
-from smdb_web_server import Serverfrom smdb_web_server import Protocol
-
 # SMDB Web Server
 An easy to use, not secured web server, because I don't like the other options, and I like to create my own solutions most of the time.
 
@@ -19,7 +17,7 @@ An easy to use, not secured web server, because I don't like the other options, 
 ## Requirements
 
  - Python 3.13 or newer (the server uses `warnings.deprecated`)
- - [websockets](https://pypi.org/project/websockets/), a version that provides `websockets.asyncio.server` (13.0 or newer)
+ - [websockets](https://pypi.org/project/websockets/) 17 or newer (the HTTP server hands the websocket connections over to the websockets 17 `Server` API)
  - `smdb_logger` (it is imported by the server, but passing a logger is optional)
 
 ## Usage
@@ -82,7 +80,24 @@ def index_handler(url_data: UrlData) -> str:
 server.add_url_rule("/", index_handler)
 ```
 
-`add_url_rule(rule, callback, protocol=Protocol.Get, disable_cache=False)` registers `callback` for requests to `rule`. The method will be called with a `GET` request by default. This can be changed with the optional `protocol` parameter, which can be `Protocol.Get`, `Protocol.Put` or `Protocol.Post`.
+`add_url_rule(rule, callback, protocol=None, disable_cache=False)` registers `callback` for requests to `rule`. The protocol of the requests it handles is, in this order:
+ 1. the `protocol` parameter, if it is given (`Protocol.Get`, `Protocol.Put` or `Protocol.Post`),
+ 2. the protocol the handler was decorated with (see below),
+ 3. otherwise `Protocol.Get`.
+
+A handler can be decorated with the protocol it supports, so it doesn't have to be repeated when registering it:
+
+```python
+from smdb_web_server import Protocol
+
+@Protocol.Post
+def post_handler(url_data: UrlData) -> None:
+    ...
+
+server.add_url_rule("/post", post_handler)  # registered as a POST handler
+```
+
+`Protocol.Get`, `Protocol.Put` and `Protocol.Post` all work this way, and return the decorated function unchanged. An explicit `protocol` parameter wins over the decorator.
 
 Handlers can be normal functions or `async` functions.
 
@@ -96,7 +111,7 @@ def help_handler(url_data: UrlData) -> str:
     ...
 ```
 
-The decorator takes the same `rule`, `protocol` and `disable_cache` parameters as `add_url_rule`, and returns the decorated function unchanged. If `rule` is left out, the function's name is used as the rule exactly as it is, without a leading `/`.
+The decorator takes the same `rule`, `protocol` and `disable_cache` parameters as `add_url_rule`, and returns the decorated function unchanged. To combine them, put the `Protocol` decorator below it (`@Server.as_url_rule("/post")` above `@Protocol.Post`), because the rule is registered as soon as `as_url_rule` is applied. If `rule` is left out, the function's name is used as the rule exactly as it is, without a leading `/`.
 
 To disable caching for one page, set the `disable_cache` flag to true when creating the handler:
 
@@ -113,15 +128,6 @@ All handlers can fail with a [KnownError](#knownerror) exception, which will res
 
 There is a catch-all for all handlers. Creating a rule with "*" as a rule will handle all incoming requests of that type that don't have a handler.
 
-> Handlers can be decorated with the protocol they support:
-> ```python
-> @Protocol.Post
-> def post_handler(url_data: UrlData) -> None:
->  [...]
-> 
-> server.add_url_rule("rule", post_handler)
-> ```
-
 ### Starting and stopping
 
 To start the server, use either the `serve_forever` or the `serve_forever_threaded` function. Both take the [template dictionary](#template-dictionary) and the [static dictionary](#static-dictionary). The first will be a blocking call, the second will create a new thread, start it and return it. The name of the thread can be set with the optional `thread_name` parameter (default: `SMDB HTTP Server`).
@@ -135,6 +141,8 @@ To stop the server, call `stop`. This ends the blocking call, or the thread crea
 ```python
 server.stop()
 ```
+
+`stop` shuts the server down in this order: if websockets are enabled, the messages that are still waiting are sent and the websocket connections are closed, and only then is the HTTP server closed. `stop` waits for the websockets to be closed, for at most 5 seconds. After that the HTTP server is closed anyway, which cuts off any client that has not answered the closing handshake by then. Call it from a thread other than the server's own, typically the main thread after `serve_forever_threaded`. Do not call it from a request handler, from `websocket_callback`, or from a signal handler while `serve_forever` blocks the same thread: all of those run on the server's event loop, which the shutdown needs.
 
 ## GET handler
 
@@ -216,7 +224,7 @@ Both settings are needed together:
 
 When a connection tries to upgrade to a websocket connection, it will be handed over to websockets, and the messages will be handled through the server. Every connection gets its own `uuid`, which is passed to `websocket_callback` together with each incoming message. If websockets are disabled, the connection is closed with the reason "Websocket server is disabled". 
 
-When a connection is closed, `websocket_callback` will be called with `None` as message. This also happens for every open connection when the server is stopped. When the server is stopped, the messages still waiting to be sent are sent first, then the connections are closed with the reason "Server closed".
+When a connection is closed, `websocket_callback` will be called with `None` as message. This also happens for every open connection when the server is stopped. When the server is stopped, the messages still waiting to be sent are sent first, then the connections are closed with the reason "Server closed", and only after that is the HTTP server closed (see [Starting and stopping](#starting-and-stopping)).
 
 Sending to a connection is simple.
 
@@ -229,8 +237,9 @@ The message is added to a queue that belongs to that connection, and a backgroun
  - If there is no connection with the given `uuid`, a warning is logged and the message is dropped.
  - Every connection can have up to 15 messages waiting to be sent. If its queue is full, `send_websocket_message` does not wait, it raises `queue.Full` (from the standard `queue` module). Catch it if you may send bursts of messages.
  - The messages still waiting when a connection closes are dropped.
- - `websocket_callback` is called on the server's event loop, so keep it short. Do not call `send_websocket_message` from inside it: the background task holds a lock while it sends, and `send_websocket_message` waits for that lock, which blocks the event loop the background task needs in order to finish. Call it from another thread instead.
+ - `websocket_callback` is called on the server's event loop, so keep it short. It is fine to call `send_websocket_message` from inside it, as that never blocks.
  - The background task only runs when the server was started with `serve_forever` or `serve_forever_threaded`.
+ - The websocket connections, their queues and the "finished" state that `stop` waits for are shared by every `Server` in the process, so run only one `Server` at a time.
 
 ## Data
 
@@ -315,16 +324,15 @@ Values: `Get`, `Put`, `Post`
 
 ### UrlData
 
-This dataclass contains the following fields, either filled or containing `None`:
- 
- - path: `String` object (Path after the first '/' in the URL)
- - fragment: `String` object (Data following the `#` in the URL)
- - query: `Dictionary` with string keys and values (Data following the `?` in the URL). The key will be the part following the `?` or `&` characters, and the value will be the part after the `=` sign. If there is no value, `None` will be used as a value in the dictionary.
- - data: `Bytes` object (Payload of the request, if available)
- - source_address: `String` object (source adders of the request)
- - source_port: `String` object (source port of the request)
- - headers: `Dictionary` with string keys and values (The request's headers)
+This dataclass contains the following fields:
 
+ - path: `String` object (The path of the URL, with its leading `/`, without the query and the fragment. For `/users?id=1#top` it is `/users`)
+ - fragment: `String` object (Data following the `#` in the URL, an empty string if there is none)
+ - query: `Dictionary` with string keys and values (Data following the `?` in the URL). The key will be the part following the `?` or `&` characters, and the value will be the part after the first `=` sign, so a value can contain `=` itself (`token=abc==` gives `abc==`). If there is no value, an empty string is used as a value in the dictionary.
+ - data: `Bytes` object (Payload of the request, empty if the request has no body)
+ - source_address: `String` object (source address of the request)
+ - source_port: `Integer` (source port of the request)
+ - headers: `Dictionary` with string keys and values (The request's headers)
 
 ## DirectoryWalker
 

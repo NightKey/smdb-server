@@ -94,6 +94,11 @@ class ServerTestCase(unittest.IsolatedAsyncioTestCase):
         patcher = patch.object(Server, "websocket_connections_lock", threading.Lock())
         patcher.start()
         self.addCleanup(patcher.stop)
+        # Fresh event: stop() waits for it, so one that a test leaves cleared (a watchdog that
+        # never finished) must not make stop() wait in the tests after it. Server() sets it.
+        patcher = patch.object(Server, "websocket_finished", threading.Event())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # Log into buffers instead of the console. Everything the server logs
         # can be read back with self.log_out.getvalue() / self.log_err.getvalue().
         self.log_out, self.log_err = io.StringIO(), io.StringIO()
@@ -198,6 +203,45 @@ class TestUrlRules(ServerTestCase):
         self.assertEqual(post_rules["/qd"], (self.post_none_handler, False))
         self.assertEqual(get_rules, {})
         self.assertEqual(put_rules, {})
+
+    async def test_the_protocol_decorators_return_the_function_unchanged(self):
+        def handler(data):
+            return "x"
+        for protocol in (Protocol.Get, Protocol.Put, Protocol.Post):
+            with self.subTest(protocol=protocol):
+                self.assertIs(protocol(handler), handler)
+                self.assertIs(handler.protocol, protocol)
+
+    async def test_decorated_handlers_go_to_the_table_of_their_protocol(self):
+        @Protocol.Get
+        def get_handler(data):
+            return "get"
+
+        @Protocol.Put
+        def put_handler(data):
+            return "put"
+
+        @Protocol.Post
+        def post_handler(data):
+            return "post"
+        for rule, handler in (("/g", get_handler), ("/p", put_handler), ("/q", post_handler)):
+            Server.add_url_rule(rule, handler)
+        self.assertEqual(get_rules, {"/g": (get_handler, False)})
+        self.assertEqual(put_rules, {"/p": (put_handler, False)})
+        self.assertEqual(post_rules, {"/q": (post_handler, False)})
+
+    async def test_an_explicit_protocol_wins_over_the_decorator(self):
+        Server.add_url_rule("/qd", self.post_none_handler, Protocol.Put)
+        self.assertEqual(put_rules["/qd"], (self.post_none_handler, False))
+        self.assertEqual(post_rules, {})
+
+    async def test_the_url_rule_decorator_uses_the_protocol_of_a_decorated_handler(self):
+        @Server.as_url_rule("/stacked")
+        @Protocol.Post
+        def stacked(data):
+            return "x"
+        self.assertEqual(post_rules["/stacked"], (stacked, False))
+        self.assertEqual(get_rules, {})
 
     async def test_disable_cache_flag_is_stored_with_the_callback(self):
         callback = lambda data: "x"
@@ -509,6 +553,7 @@ class TestWebsocketsDisabled(ServerTestCase):
     async def test_watchdog_refuses_to_run_without_a_callback(self):
         with self.assertRaises(ValueError):
             await self.server.websocket_watchdog()
+        self.assertTrue(Server.websocket_finished.is_set(), "the watchdog refused to start, so nothing is unfinished")
 
 
 class TestSendWebsocketMessage(ServerTestCase):
@@ -673,6 +718,50 @@ class TestWebsocketWatchdog(ServerTestCase):
         Server.websocket_connections[uuid4().hex] = websocket
         await self.run_one_iteration()
         websocket.send.assert_not_awaited()
+
+    async def test_the_finished_flag_is_cleared_while_the_watchdog_runs_and_set_afterwards(self):
+        seen = []
+
+        async def stop_after_first_sleep(_delay):
+            seen.append(Server.websocket_finished.is_set())
+            self.server.close_event.set()
+
+        self.assertTrue(Server.websocket_finished.is_set())
+        with patch.object(SERVER_MODULE.asyncio, "sleep", stop_after_first_sleep):
+            await asyncio.wait_for(self.server.websocket_watchdog(), timeout=5)
+        self.assertEqual([False], seen)
+        self.assertTrue(Server.websocket_finished.is_set())
+
+    async def test_cancelling_the_watchdog_still_flushes_and_closes_and_sets_the_finished_flag(self):
+        uuid, websocket = self.connect()
+        task = asyncio.create_task(self.server.websocket_watchdog())
+        for _ in range(3):
+            await asyncio.sleep(0)  # it has started and waits for its next round
+        self.assertFalse(Server.websocket_finished.is_set())
+        self.server.send_websocket_message(uuid, "last words")
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        websocket.send.assert_awaited_once_with("last words")
+        websocket.close.assert_awaited_once_with(reason="Server closed")
+        self.assertTrue(Server.websocket_finished.is_set())
+
+    async def test_the_finished_flag_is_set_even_if_closing_a_connection_fails(self):
+        uuid, websocket = self.connect()
+        websocket.close.side_effect = RuntimeError("could not close")
+        with patch.object(self.server, "try_log") as try_log:
+            await self.run_one_iteration()  # must not raise
+        self.assertTrue(Server.websocket_finished.is_set())
+        self.assertIn(LEVEL.ERROR, self.logged_levels(try_log))
+
+    async def test_one_connection_failing_to_close_does_not_stop_the_others_from_closing(self):
+        (first, first_ws), (second, second_ws) = self.connect(), self.connect()
+        first_ws.close.side_effect = RuntimeError("could not close")
+        with patch.object(self.server, "try_log") as try_log:
+            await self.run_one_iteration()
+        second_ws.close.assert_awaited_once_with(reason="Server closed")
+        self.assertIn(LEVEL.ERROR, self.logged_levels(try_log))
+        self.assertTrue(Server.websocket_finished.is_set())
 
     async def test_all_connections_are_closed_on_shutdown(self):
         sockets = {uuid4().hex: FakeWebsocket(), uuid4().hex: FakeWebsocket()}
@@ -964,6 +1053,44 @@ class TestStop(ServerTestCase):
     async def test_stop_works_without_a_logger(self):
         Server("127.0.0.1", 0).stop()
 
+    async def test_stop_waits_for_the_websockets_before_closing_the_server(self):
+        self.server.server = MagicMock(name="asyncio_server")
+        self.server.server_task = MagicMock(name="task")
+        Server.websocket_finished.clear()  # the watchdog is still flushing and closing the websockets
+        stopper = threading.Thread(target=self.server.stop, daemon=True)
+        stopper.start()
+        await asyncio.to_thread(stopper.join, 0.35)
+        self.assertTrue(stopper.is_alive(), "stop() did not wait")
+        self.assertTrue(self.server.close_event.is_set(), "the watchdog was not asked to finish")
+        self.server.server.close.assert_not_called()
+        self.server.server_task.cancel.assert_not_called()
+
+        Server.websocket_finished.set()  # the watchdog is done
+        await asyncio.to_thread(stopper.join, 2)
+        self.assertFalse(stopper.is_alive(), "stop() did not continue")
+        self.server.server.close.assert_called_once()
+        self.server.server_task.cancel.assert_called_once()
+
+    async def test_stop_waits_at_most_five_seconds_for_the_websockets(self):
+        self.server.server = MagicMock(name="asyncio_server")
+        self.server.server_task = MagicMock(name="task")
+        never_finished = MagicMock(name="websocket_finished")
+        never_finished.wait.return_value = False  # what Event.wait(timeout) returns when it times out
+        with patch.object(Server, "websocket_finished", never_finished):
+            self.server.stop()
+        never_finished.wait.assert_called_once_with(timeout=5)
+        self.server.server.close.assert_called_once()
+        self.server.server_task.cancel.assert_called_once()
+
+    async def test_stop_does_not_wait_when_no_websocket_watchdog_is_running(self):
+        self.server.server = MagicMock(name="asyncio_server")
+        self.server.server_task = MagicMock(name="task")
+        stopper = threading.Thread(target=self.server.stop, daemon=True)
+        stopper.start()
+        await asyncio.to_thread(stopper.join, 1)
+        self.assertFalse(stopper.is_alive())
+        self.server.server.close.assert_called_once()
+
 
 # --------------------------------------------------------------------------- real sockets
 
@@ -1073,8 +1200,13 @@ class TestServingOverSockets(ServerTestCase):
 
 class TestServeForeverThreaded(unittest.TestCase):
     def setUp(self) -> None:
-        for state in (get_rules, put_rules, post_rules, TEMPLATES, STATIC):
+        for state in (get_rules, put_rules, post_rules, TEMPLATES, STATIC,
+                      Server.websocket_connections, Server.websocket_message_queue):
             patcher = patch.dict(state, {}, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for name, replacement in (("websocket_connections_lock", threading.Lock()), ("websocket_finished", threading.Event())):
+            patcher = patch.object(Server, name, replacement)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -1101,9 +1233,9 @@ class TestServeForeverThreaded(unittest.TestCase):
             if not loop.is_running() and not loop.is_closed():
                 loop.close()
 
-    def start_server(self):
+    def start_server(self, **options):
         logger = Logger(level=LEVEL.TRACE, out=io.StringIO(), err=io.StringIO())
-        server = Server("127.0.0.1", 0, logger=logger)
+        server = Server("127.0.0.1", 0, logger=logger, **options)
         Server.add_url_rule("/ping", lambda data: "pong")
 
         # See TestServingOverSockets: accepted connections are closed by hand
@@ -1124,13 +1256,23 @@ class TestServeForeverThreaded(unittest.TestCase):
         self.assertTrue(server.server and server.server.sockets, "server did not start")
         return server, thread, server.server.sockets[0].getsockname()[1]
 
+    @staticmethod
+    def stop_in_a_thread(server, timeout: float = 10) -> bool:
+        """Calls server.stop() from a helper thread and says whether it returned in time.
+
+        stop() waits for the websocket shutdown, so one that never returns has to fail the test instead of hanging it."""
+        stopper = threading.Thread(target=server.stop, daemon=True)
+        stopper.start()
+        stopper.join(timeout)
+        return not stopper.is_alive()
+
     def stop_server(self, server, thread) -> None:
         if not thread.is_alive():
             return
         for loop, writer in self.accepted:
             loop.call_soon_threadsafe(writer.close)
         time.sleep(0.5)
-        server.stop()
+        self.stop_in_a_thread(server)
         thread.join(timeout=10)
 
     def test_serves_in_a_background_thread_and_stops(self):
@@ -1153,6 +1295,28 @@ class TestServeForeverThreaded(unittest.TestCase):
         self.assertTrue(received.endswith(b"pong"), received)
 
         self.stop_server(server, thread)
+        self.assertFalse(thread.is_alive(), "server thread did not stop")
+
+    def test_stop_flushes_and_closes_the_websockets_before_it_returns(self):
+        server, thread, _ = self.start_server(enable_websocket_server=True, websocket_callback=lambda _, __: None)
+        events = []
+        websocket, uuid = FakeWebsocket(), uuid4().hex
+        websocket.send.side_effect = lambda message: events.append(("send", message))
+        websocket.close.side_effect = lambda **kwargs: events.append(("close", kwargs["reason"]))
+        Server.websocket_connections[uuid] = websocket
+        Server.websocket_message_queue[uuid] = Queue(15)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and Server.websocket_finished.is_set():
+            time.sleep(0.01)
+        self.assertFalse(Server.websocket_finished.is_set(), "the websocket watchdog did not start")
+
+        server.send_websocket_message(uuid, "last words")
+        self.assertTrue(self.stop_in_a_thread(server), "stop() never returned")
+
+        # stop() only returns once the websockets are closed
+        self.assertEqual([("send", "last words"), ("close", "Server closed")], events)
+        self.assertTrue(Server.websocket_finished.is_set())
+        thread.join(timeout=10)
         self.assertFalse(thread.is_alive(), "server thread did not stop")
 
     def test_event_loop_is_closed_once_serving_ends(self):

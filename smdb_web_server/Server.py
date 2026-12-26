@@ -1,5 +1,5 @@
 import asyncio
-from gc import callbacks
+import time
 from queue import Queue
 from threading import Event, Thread, Lock
 from typing import Callable, Dict, Optional, Any, List, Coroutine, Union, Literal, overload
@@ -19,6 +19,7 @@ CallbackHandler = Union[Callable[[UrlData], Union[str, None]], Callable[[UrlData
 GetCallbackHandler = Union[Callable[[UrlData], str], Callable[[UrlData], Coroutine[Any, Any, str]]]
 
 class Server(Base):
+    websocket_finished: Event = Event()
     websocket_connections_lock: Lock = Lock()
     websocket_connections: Dict[str, WebsocketServerConnection] = {}
     websocket_message_queue: Dict[str, Queue] = {}
@@ -57,6 +58,7 @@ class Server(Base):
             self.try_log(message="Websockets are enabled but callback is None", level=LEVEL.ERROR)
         if not enable_websocket_server and websocket_callback is not None:
             self.try_log(message="Websockets are disabled but callback is not None", level=LEVEL.WARNING)
+        self.websocket_finished.set()
 
     @wrapped
     def render_template_file(self, name: str, **kwargs) -> str:
@@ -171,12 +173,13 @@ class Server(Base):
         self.websocket_connections[uuid] = connection
         self.websocket_message_queue[uuid] = Queue(15)
         self.websocket_connections_lock.release()
-        asyncio.get_event_loop().create_task(self.handle_connection(uuid))
         asyncio.get_event_loop().create_task(connection.wait_closed())
+        asyncio.get_event_loop().create_task(self.handle_connection(uuid))
 
     @async_wrapped
     async def handle_connection(self, uuid: str) -> None:
         connection = self.websocket_connections[uuid]
+        self.try_log(message=f"Handler for {uuid} is started.")
         if self.websocket_callback is None:
             raise ValueError("websocket_callback is None but websockets are enabled!")
         try:
@@ -212,10 +215,12 @@ class Server(Base):
             self.websocket_connections_lock.release()
 
     async def __iterate_queus(self) -> None:
+        self.try_trace(message="Iterating queues")
         self.websocket_connections_lock.acquire()
         uuid_queue_map = list(self.websocket_message_queue.items())
         self.websocket_connections_lock.release()
         for uuid, queue in uuid_queue_map:
+            self.try_trace(message=f"{uuid} connection has {queue.qsize()} size queue.")
             try:
                 connection: Optional[WebsocketServerConnection] = None
                 if queue.qsize() > 0:
@@ -236,12 +241,15 @@ class Server(Base):
 
     @async_wrapped
     async def __send_websocket_message(self, uuid: str, connection: WebsocketServerConnection, message: str) -> bool:
+        self.try_trace(message=f'Send websocket message to uuid {uuid}: {message}')
         try:
             await connection.send(message)
             return True
         except ConnectionClosedOK:
+            self.try_log(message=f'Connection with uuid {uuid} closed cleanly.')
             return False
-        except ConnectionClosedError:
+        except ConnectionClosedError as ce:
+            self.try_log(message=f'Connection with uuid {uuid} closed with exception.', exception=ce, level=LEVEL.ERROR)
             return False
         except Exception as ex:
             self.try_log(message=f'Exception while sending message {uuid}', exception=ex, level=LEVEL.ERROR)
@@ -251,23 +259,30 @@ class Server(Base):
     async def websocket_watchdog(self) -> None:
         if self.websocket_callback is None:
             raise ValueError("websocket_callback is None but websockets are enabled!")
-        while not self.close_event.is_set():
-            if self.logger is not None:
-                self.logger.heartbeat(".")
-            await self.__iterate_queus()
-            await asyncio.sleep(0.1)
-        else:
+        self.websocket_finished.clear()
+        try:
+            while not self.close_event.is_set():
+                if self.logger is not None:
+                    self.logger.heartbeat(".")
+                await self.__iterate_queus()
+                await asyncio.sleep(0.1)
+        finally:
             self.try_trace(message="Emptying websocket message queues")
             await self.__iterate_queus()
             self.try_trace(message="Closing all websocket connections")
             for uuid, connection in list(self.websocket_connections.items()):
-                await connection.close(reason="Server closed")
+                try:
+                    await connection.close(reason="Server closed")
+                except Exception as ex:
+                    self.try_log(message=f"Exception during websocket close for uuid {uuid}", exception=ex, level=LEVEL.ERROR)
+            self.websocket_finished.set()
 
     def stop(self):
         try:
             self.try_log(message="Stopping server")
             if self.server:
                 self.close_event.set()
+                self.websocket_finished.wait(timeout=5)
                 self.server.close()
                 self.server_task.cancel()
         except Exception as ex:
